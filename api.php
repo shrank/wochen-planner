@@ -7,6 +7,10 @@ declare(strict_types=1);
 //   POST api.php  { week, days, notes, closed, base_revision } -> { ok: true, revision }
 //   GET  api.php?shitlist=1               -> { items, revision }  (global "Shit-Liste" backlog)
 //   POST api.php  { type: "shitlist", items, base_revision } -> { ok: true, revision }  (saves the shit-list)
+//   GET  api.php?routine=1                -> { items: [{id,text}], revision }  ("Dia a Dia" routine list)
+//   POST api.php  { type: "routine", items, base_revision } -> { ok: true, revision }  (saves the routine list)
+//
+// Week payloads also carry `routine: { <day>: [routine ids checked that day] }`.
 //
 // One week is always read/written as a whole, mirroring how the frontend
 // keeps the whole week in memory and saves it after every change. Writes use
@@ -20,6 +24,9 @@ require __DIR__ . '/db.php';
 const DAYS = ["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
 const NOTE_SECTIONS = ["Diverses","Kaufen","Ausblick"];
 const SLOTS_PER_DAY = 8;
+const ROUTINE_MAX_ITEMS = 100;
+const ROUTINE_MAX_TEXT_BYTES = 500;
+const ROUTINE_ID_PATTERN = '/^[a-z0-9]{1,16}$/';
 
 class ConflictException extends Exception {
     public int $serverRevision;
@@ -99,11 +106,46 @@ function canonical_payload(array $payload): array {
             ];
         }
     }
+    // Only part of the hash once something is checked, so weeks saved before
+    // this feature keep their stored hash (idempotent-retry detection).
+    $routine = canonical_routine_checks($payload);
+    if (array_filter($routine)) {
+        $canonical['routine'] = $routine;
+    }
     return $canonical;
 }
 
-function canonical_hash(array $payload): string {
+// { day: [unique valid routine ids, sorted] } for every day.
+function canonical_routine_checks(array $payload): array {
+    $raw = is_array($payload['routine'] ?? null) ? $payload['routine'] : [];
+    $out = [];
+    foreach (DAYS as $day) {
+        $ids = [];
+        $list = is_array($raw[$day] ?? null) ? $raw[$day] : [];
+        foreach ($list as $id) {
+            if (is_string($id) && preg_match(ROUTINE_ID_PATTERN, $id)) $ids[$id] = true;
+        }
+        $ids = array_keys($ids);
+        sort($ids, SORT_STRING);
+        $out[$day] = array_slice($ids, 0, ROUTINE_MAX_ITEMS);
+    }
+    return $out;
+}
+
+function canonical_hash(array $payload, ?array $routineOverride = null): string {
     $canonical = canonical_payload($payload);
+    if ($routineOverride !== null) {
+        // The week content_hash must reflect what will actually be written,
+        // not what was sent: checks referencing ids that are not in
+        // routine_items are dropped, and a hash that still counted them would
+        // make every later identical save an idempotent no-op — the check
+        // could never be written even after the routine save succeeded.
+        if (array_filter($routineOverride)) {
+            $canonical['routine'] = array_map('array_values', $routineOverride);
+        } else {
+            unset($canonical['routine']);
+        }
+    }
     $json = json_encode($canonical, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
     return hash('sha256', $json);
 }
@@ -133,8 +175,58 @@ function validate_items(array $items): void {
     }
 }
 
+// Creates the "Dia a Dia" tables on installs whose database predates them
+// (Docker only imports schema.sql on the very first start). DDL commits
+// implicitly, so this must run outside any transaction. Returns false when
+// the tables are missing and cannot be created; the week then works without
+// routine checks instead of failing as a whole.
+function ensure_routine_tables(PDO $pdo): bool {
+    static $ok = null;
+    if ($ok !== null) return $ok;
+    try {
+        // Probe for the tables first: MySQL checks the CREATE privilege before
+        // the IF NOT EXISTS branch, so an app user without CREATE would fail
+        // here forever even on a correctly migrated (manual-install) schema.
+        $stmt = $pdo->query("
+            SELECT table_name FROM information_schema.tables
+            WHERE table_schema = DATABASE()
+              AND table_name IN ('routine_items','routine_meta','routine_checks')
+        ");
+        $existing = array_map('strtolower', $stmt ? $stmt->fetchAll(PDO::FETCH_COLUMN) : []);
+        if (count($existing) === 3) {
+            $ok = true;
+            return $ok;
+        }
+        $pdo->exec('CREATE TABLE IF NOT EXISTS routine_items (
+            id VARCHAR(16) NOT NULL PRIMARY KEY,
+            position INT UNSIGNED NOT NULL,
+            text VARCHAR(500) NOT NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        $pdo->exec('CREATE TABLE IF NOT EXISTS routine_meta (
+            id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+            revision INT UNSIGNED NOT NULL DEFAULT 0,
+            content_hash VARCHAR(64) NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        $pdo->exec('INSERT IGNORE INTO routine_meta (id, revision) VALUES (1, 0)');
+        $pdo->exec('CREATE TABLE IF NOT EXISTS routine_checks (
+            week_start DATE NOT NULL,
+            day_name VARCHAR(20) NOT NULL,
+            routine_id VARCHAR(16) NOT NULL,
+            PRIMARY KEY (week_start, day_name, routine_id),
+            KEY idx_routine (routine_id),
+            CONSTRAINT fk_routine_checks_week FOREIGN KEY (week_start)
+              REFERENCES weeks(week_start) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+        $ok = true;
+    } catch (PDOException $e) {
+        error_log('week-planner: routine tables unavailable: ' . $e->getMessage());
+        $ok = false;
+    }
+    return $ok;
+}
+
 function load_week(PDO $pdo, string $week): array {
-    $result = ['days' => [], 'notes' => [], 'closed' => false, 'revision' => 0];
+    $result = ['days' => [], 'notes' => [], 'closed' => false, 'revision' => 0, 'routine' => []];
 
     $stmt = $pdo->prepare('SELECT closed, revision, content_hash FROM weeks WHERE week_start = ?');
     $stmt->execute([$week]);
@@ -176,6 +268,18 @@ function load_week(PDO $pdo, string $week): array {
         ];
     }
 
+    foreach (DAYS as $day) {
+        $result['routine'][$day] = [];
+    }
+    if (ensure_routine_tables($pdo)) {
+        $stmt = $pdo->prepare('SELECT day_name, routine_id FROM routine_checks WHERE week_start = ? ORDER BY routine_id');
+        $stmt->execute([$week]);
+        foreach ($stmt as $row) {
+            if (!in_array($row['day_name'], DAYS, true)) continue;
+            $result['routine'][$row['day_name']][] = $row['routine_id'];
+        }
+    }
+
     return $result;
 }
 
@@ -188,7 +292,8 @@ function save_week(PDO $pdo, string $week, array $payload, int $baseRevision, bo
     $days = is_array($payload['days'] ?? null) ? $payload['days'] : [];
     $notes = is_array($payload['notes'] ?? null) ? $payload['notes'] : [];
     $closed = !empty($payload['closed']) ? 1 : 0;
-    $newHash = canonical_hash($payload);
+    $routineChecks = canonical_routine_checks($payload);
+    $routineOk = ensure_routine_tables($pdo); // DDL: must run before the transaction
 
     $pdo->beginTransaction();
     try {
@@ -197,6 +302,20 @@ function save_week(PDO $pdo, string $week, array $payload, int $baseRevision, bo
         $row = $stmt->fetch();
         $serverRevision = $row ? (int)$row['revision'] : 0;
         $serverHash = $row ? ($row['content_hash'] ?? null) : null;
+
+        // Hash what will actually be written (see canonical_hash): checks for
+        // ids that are missing from routine_items are dropped below, so they
+        // must not be part of the hash — and without the routine tables the
+        // checks are excluded entirely.
+        if ($routineOk) {
+            $knownKeys = array_fill_keys($pdo->query('SELECT id FROM routine_items')->fetchAll(PDO::FETCH_COLUMN), true);
+            foreach ($routineChecks as $day => $ids) {
+                $routineChecks[$day] = array_values(array_filter($ids, function ($id) use ($knownKeys) { return isset($knownKeys[$id]); }));
+            }
+            $newHash = canonical_hash($payload, $routineChecks);
+        } else {
+            $newHash = canonical_hash($payload, []);
+        }
 
         if (!$force && $baseRevision !== $serverRevision) {
             // Same content means this is an idempotent retry, not a real conflict.
@@ -248,6 +367,114 @@ function save_week(PDO $pdo, string $week, array $payload, int $baseRevision, bo
                 $insertNote->execute([$week, $section, $pos, $item['text'], $item['date'], $item['time'], $item['done'] ? 1 : 0]);
                 $pos++;
             }
+        }
+
+        if ($routineOk) {
+            $pdo->prepare('DELETE FROM routine_checks WHERE week_start = ?')->execute([$week]);
+            // Only ids that still exist in the routine list: checks for deleted
+            // tasks are dropped instead of lingering in the week.
+            $insertCheck = $pdo->prepare(
+                'INSERT IGNORE INTO routine_checks (week_start, day_name, routine_id) SELECT ?, ?, id FROM routine_items WHERE id = ?'
+            );
+            foreach ($routineChecks as $day => $ids) {
+                foreach ($ids as $id) {
+                    $insertCheck->execute([$week, $day, $id]);
+                }
+            }
+        }
+
+        $pdo->commit();
+        return ['revision' => $nextRevision];
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}
+
+/* ------------------------------------------------------------------
+   "Dia a Dia" routine list (global, same tasks for every day).
+   Whole-list read/write with optimistic locking, like the shit-list.
+   Per-day check state lives in the week (routine_checks).
+   ------------------------------------------------------------------ */
+
+function canonical_routine_items(array $payload): array {
+    $items = is_array($payload['items'] ?? null) ? $payload['items'] : [];
+    $out = [];
+    foreach ($items as $raw) {
+        if (!is_array($raw)) continue;
+        $out[] = ['id' => (string)($raw['id'] ?? ''), 'text' => (string)($raw['text'] ?? '')];
+    }
+    return $out;
+}
+
+function validate_routine_items($items): void {
+    if (!is_array($items) || count($items) > ROUTINE_MAX_ITEMS) {
+        bad_request('Too many or invalid routine items (max ' . ROUTINE_MAX_ITEMS . ', expected array).');
+    }
+    $seen = [];
+    foreach ($items as $raw) {
+        if (!is_array($raw)) bad_request('Invalid routine item (expected object).');
+        $id = $raw['id'] ?? null;
+        $text = $raw['text'] ?? null;
+        if (!is_string($id) || !preg_match(ROUTINE_ID_PATTERN, $id)) bad_request('Invalid routine item id.');
+        if (isset($seen[$id])) bad_request('Duplicate routine item id.');
+        $seen[$id] = true;
+        if (!is_string($text)) bad_request('Invalid routine item text (expected string).');
+        if (strlen($text) > ROUTINE_MAX_TEXT_BYTES) bad_request('Routine item text too long (max ' . ROUTINE_MAX_TEXT_BYTES . ' bytes).');
+    }
+}
+
+function load_routine(PDO $pdo): array {
+    $result = ['items' => [], 'revision' => 0];
+    $row = $pdo->query('SELECT revision FROM routine_meta WHERE id = 1')->fetch();
+    if ($row) $result['revision'] = (int)$row['revision'];
+    foreach ($pdo->query('SELECT id, text FROM routine_items ORDER BY position ASC') as $r) {
+        $result['items'][] = ['id' => $r['id'], 'text' => $r['text'] ?? ''];
+    }
+    return $result;
+}
+
+function save_routine(PDO $pdo, array $payload, int $baseRevision): array {
+    $items = canonical_routine_items($payload);
+    $newHash = hash('sha256', json_encode($items, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+    $pdo->beginTransaction();
+    try {
+        $row = $pdo->query('SELECT revision, content_hash FROM routine_meta WHERE id = 1 FOR UPDATE')->fetch();
+        $serverRevision = $row ? (int)$row['revision'] : 0;
+        $serverHash = $row ? ($row['content_hash'] ?? null) : null;
+
+        if ($serverHash !== null && $newHash === $serverHash) {
+            // unchanged content (or an idempotent retry): nothing to write
+            $pdo->commit();
+            return ['revision' => $serverRevision];
+        }
+        if ($baseRevision !== $serverRevision) {
+            $serverState = load_routine($pdo);
+            $pdo->commit();
+            throw new ConflictException($serverRevision, $serverState, 'routine list');
+        }
+
+        $nextRevision = $serverRevision + 1;
+        $pdo->prepare('INSERT INTO routine_meta (id, revision, content_hash) VALUES (1, ?, ?) ON DUPLICATE KEY UPDATE revision = VALUES(revision), content_hash = VALUES(content_hash)')
+            ->execute([$nextRevision, $newHash]);
+
+        $pdo->exec('DELETE FROM routine_items');
+        $insert = $pdo->prepare('INSERT INTO routine_items (id, position, text) VALUES (?, ?, ?)');
+        $ids = [];
+        foreach ($items as $pos => $item) {
+            $insert->execute([$item['id'], $pos, $item['text']]);
+            $ids[] = $item['id'];
+        }
+
+        // A deleted task disappears from every day, past ones included.
+        if ($ids) {
+            $placeholders = implode(',', array_fill(0, count($ids), '?'));
+            $pdo->prepare("DELETE FROM routine_checks WHERE routine_id NOT IN ($placeholders)")->execute($ids);
+        } else {
+            $pdo->exec('DELETE FROM routine_checks');
         }
 
         $pdo->commit();
@@ -382,6 +609,19 @@ try {
     $pdo = get_pdo();
 
     if ($method === 'GET') {
+        if (isset($_GET['routine'])) {
+            if (!ensure_routine_tables($pdo)) {
+                echo json_encode(['items' => [], 'revision' => 0, 'migration' => true]);
+                exit;
+            }
+            if (!empty($_GET['revision_only'])) {
+                $row = $pdo->query('SELECT revision FROM routine_meta WHERE id = 1')->fetch();
+                echo json_encode(['revision' => $row ? (int)$row['revision'] : 0]);
+                exit;
+            }
+            echo json_encode(load_routine($pdo));
+            exit;
+        }
         if (isset($_GET['shitlist'])) {
             try {
                 if (!empty($_GET['revision_only'])) {
@@ -431,6 +671,29 @@ try {
             bad_request('"base_revision" must be an integer.');
         }
         $week = $payload['week'] ?? null;
+        if (($payload['type'] ?? '') === 'routine') {
+            if (!isset($payload['base_revision'])) bad_request('Missing "base_revision" (optimistic locking required).');
+            validate_routine_items($payload['items'] ?? null);
+            if (!ensure_routine_tables($pdo)) {
+                http_response_code(503);
+                echo json_encode(['error' => 'Database migration required (routine tables missing).', 'code' => 'migration_required']);
+                exit;
+            }
+            try {
+                $result = save_routine($pdo, $payload, (int)$payload['base_revision']);
+                echo json_encode(['ok' => true, 'revision' => $result['revision']]);
+                exit;
+            } catch (ConflictException $e) {
+                http_response_code(409);
+                echo json_encode([
+                    'error' => 'Conflict: routine list was modified elsewhere',
+                    'code' => 'conflict',
+                    'revision' => $e->serverRevision,
+                    'server' => $e->serverState,
+                ]);
+                exit;
+            }
+        }
         if (($payload['type'] ?? '') === 'shitlist') {
             // Global shit-list save (explicit "type" discriminator).
             if (!isset($payload['base_revision'])) bad_request('Missing "base_revision" (optimistic locking required).');

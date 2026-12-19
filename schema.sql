@@ -72,3 +72,32 @@ CREATE TABLE IF NOT EXISTS week_conflicts (
   detected_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_week (week_start, detected_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- "Dia a Dia": global list of daily routine tasks (same list for every day).
+-- `id` is a stable client-generated key, so renaming a task keeps its checks.
+CREATE TABLE IF NOT EXISTS routine_items (
+  id VARCHAR(16) NOT NULL PRIMARY KEY,
+  position INT UNSIGNED NOT NULL,
+  text VARCHAR(500) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Single row (id = 1) with the global revision counter for the routine list.
+CREATE TABLE IF NOT EXISTS routine_meta (
+  id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+  revision INT UNSIGNED NOT NULL DEFAULT 0,
+  content_hash VARCHAR(64) NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+INSERT IGNORE INTO routine_meta (id, revision) VALUES (1, 0);
+
+-- Per-day check state: one row per routine task ticked off on a given day.
+-- Saved together with the week (same revision / optimistic locking).
+CREATE TABLE IF NOT EXISTS routine_checks (
+  week_start DATE NOT NULL,
+  day_name VARCHAR(20) NOT NULL,
+  routine_id VARCHAR(16) NOT NULL,
+  PRIMARY KEY (week_start, day_name, routine_id),
+  KEY idx_routine (routine_id),
+  CONSTRAINT fk_routine_checks_week FOREIGN KEY (week_start)
+    REFERENCES weeks(week_start) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

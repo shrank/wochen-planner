@@ -195,6 +195,7 @@
     display:flex;
     justify-content:space-between;
     align-items:baseline;
+    gap:4px;
   }
   .day-head .datenum{
     font-family:'Inter',sans-serif;
@@ -205,13 +206,94 @@
   /* current-day highlight (only when viewing the week that contains today) */
   .day-col.today{ background:#FBF3E6; }
   .day-col.today .day-head{ border-bottom-color:var(--margin); }
-  .day-col.today .day-head span:first-child{ color:var(--margin); }
+  .day-col.today .day-head > span:first-child{ color:var(--margin); }
   .day-col.today .day-head .datenum{
     color:var(--margin);
     border:1.5px solid var(--margin);
     border-radius:8px;
     padding:0 5px;
   }
+  /* "Dia a Dia": tapping a day header opens that day's routine checklist */
+  .day-head[data-routine-day]{ cursor:pointer; -webkit-user-select:none; user-select:none; }
+  .day-head[data-routine-day]:hover > span:first-child{ text-decoration:underline dotted; text-underline-offset:3px; }
+  .day-head .head-right{ display:flex; align-items:baseline; gap:5px; }
+  .routine-count{
+    font-family:'Inter',sans-serif;
+    font-size:0.64rem;
+    font-weight:600;
+    color:var(--ink-soft);
+    background:#fff;
+    border:1px solid var(--rule);
+    border-radius:8px;
+    padding:0 5px;
+  }
+  .routine-count.complete{ color:#fff; background:var(--check); border-color:var(--check); }
+
+  .routine-box h3{
+    margin:0 0 2px;
+    font-size:1.2rem;
+    display:flex;
+    justify-content:space-between;
+    align-items:baseline;
+    gap:10px;
+  }
+  .routine-box h3 .routine-sub{
+    font-family:'Inter',sans-serif;
+    font-size:0.74rem;
+    font-weight:500;
+    color:var(--ink-soft);
+  }
+  .routine-list{
+    margin:10px 0 12px;
+    max-height:60vh;
+    overflow-y:auto;
+    border-top:1px solid var(--rule);
+  }
+  .routine-row{
+    display:flex;
+    align-items:center;
+    gap:10px;
+    padding:9px 2px;
+    border-bottom:1px solid var(--rule);
+    cursor:pointer;
+    -webkit-user-select:none;
+    user-select:none;
+  }
+  .routine-row .dot{ margin-top:0; width:18px; height:18px; }
+  .routine-row .routine-text{ flex:1; min-width:0; font-size:1.02rem; word-break:break-word; }
+  .routine-row.done .routine-text{ text-decoration:line-through; color:var(--ink-soft); }
+  .routine-row.editing{ cursor:default; gap:4px; }
+  .routine-row.editing input{
+    flex:1;
+    min-width:0;
+    font-family:'Comic Neue', 'Comic Sans MS', cursive;
+    font-size:1rem;
+    border:1px solid var(--rule);
+    border-radius:6px;
+    padding:6px 8px;
+    color:var(--ink);
+    outline:none;
+  }
+  .routine-row.editing input:focus{ border-color:var(--check); }
+  .routine-icon-btn{
+    border:none;
+    background:none;
+    color:var(--ink-soft);
+    font-size:0.95rem;
+    padding:4px 6px;
+    cursor:pointer;
+    line-height:1;
+  }
+  .routine-icon-btn:hover{ color:var(--ink); }
+  .routine-icon-btn.del:hover{ color:var(--margin); }
+  .routine-icon-btn:disabled{ opacity:0.25; cursor:default; }
+  .routine-empty{
+    font-family:'Inter',sans-serif;
+    font-size:0.8rem;
+    color:var(--ink-soft);
+    padding:14px 2px;
+  }
+
   .slot{
     display:flex;
     align-items:flex-start;
@@ -662,6 +744,21 @@
   </div>
 </div>
 
+<div class="modal-overlay hidden" id="routineOverlay">
+  <div class="modal-box routine-box" role="dialog" aria-modal="true" aria-labelledby="routineTitle">
+    <h3><span id="routineTitle">Dia a Dia</span><span class="routine-sub" id="routineSub"></span></h3>
+    <div class="routine-list" id="routineList"></div>
+    <div class="modal-actions">
+      <div class="modal-actions-left">
+        <button class="modal-btn" id="routineEditBtn">Bearbeiten</button>
+      </div>
+      <div class="modal-actions-right">
+        <button class="modal-btn primary" id="routineCloseBtn">Fertig</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script>
 const DAYS = ["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
 const NOTE_SECTIONS = ["Diverses","Kaufen","Ausblick"];
@@ -672,6 +769,18 @@ const SHIT_MIN_CELLS = 48;
 const SHIT_MAX_ITEMS = 400;
 const SHIT_MAX_TEXT_BYTES = 8000; // must match the per-item limit in api.php
 function textTooLong(t){ return new TextEncoder().encode(t || '').length > SHIT_MAX_TEXT_BYTES; }
+const ROUTINE_ID_RE = /^[a-z0-9]{1,16}$/; // must match ROUTINE_ID_PATTERN in api.php
+const ROUTINE_MAX_ITEMS = 100;            // must match api.php
+const ROUTINE_MAX_TEXT_BYTES = 500;       // must match api.php
+const ROUTINE_CACHE_KEY = 'wp_routine';
+
+// "Dia a Dia" routine list: global, the same tasks for every day.
+let routine = null;               // { items: [{id, text}], revision }
+let routineDirty = false;         // local edits not yet on the server
+let routineSaveTimer = null;
+let routineSavePromise = null;    // set while a save request is running
+let routineDay = null;            // day name the checklist popup is open for
+let routineEditing = false;
 
 const daysGrid = document.getElementById('daysGrid');
 const notesRow = document.getElementById('notesRow');
@@ -796,7 +905,9 @@ function defaultData(){
   DAYS.forEach(d => days[d] = Array.from({length:SLOTS_PER_DAY}, emptySlot));
   const notes = {};
   NOTE_SECTIONS.forEach(n => notes[n] = [ newNoteItem() ]);
-  return {days, notes, closed:false};
+  const routine = {};
+  DAYS.forEach(d => routine[d] = []);
+  return {days, notes, closed:false, routine};
 }
 
 function normalize(d){
@@ -827,6 +938,14 @@ function normalize(d){
         done: !!i.done
       }));
     }
+  });
+  // "Dia a Dia": ids of the routine tasks checked off per day. Unknown ids are
+  // kept (the routine list may not be loaded yet); display filters them.
+  const routineIn = (d.routine && typeof d.routine === 'object' && !Array.isArray(d.routine)) ? d.routine : {};
+  d.routine = {};
+  DAYS.forEach(day => {
+    const list = Array.isArray(routineIn[day]) ? routineIn[day] : [];
+    d.routine[day] = [...new Set(list.filter(id => typeof id === 'string' && ROUTINE_ID_RE.test(id)))];
   });
   return d;
 }
@@ -876,6 +995,7 @@ async function postWeekData(weekStart, weekData, baseRevision, force){
     days: weekData.days,
     notes: weekData.notes,
     closed: !!weekData.closed,
+    routine: weekData.routine || {},
     base_revision: baseRevision
   };
   if(force) body.force = true;
@@ -948,11 +1068,18 @@ async function saveWeek(){
   dirty = false;
   saveInFlight = true;
   setSaveStatus('saving');
+  // snapshot FIRST, before any await: the week can be switched (Nächste/
+  // Vorherige) while a pending routine save is finishing — flushSave() would
+  // return immediately (dirty is already false) and the resumed save would
+  // otherwise post this week's data under the other week's date
   const weekSnapshot = currentWeekStart;
   const payload = JSON.parse(JSON.stringify(data)); // snapshot: retries must not pick up later edits
   const seqAtCopy = shitMoveSeq;
   const baseRevision = currentRevision;
   cacheWeekToLocal(weekSnapshot, payload, baseRevision);
+  // a task added and checked right away must exist on the server first,
+  // otherwise the server drops its check as unknown
+  if(routineSavePromise) await routineSavePromise.catch(() => {});
   const longText = Object.values(payload.days || {}).some(list => list.some(it => textTooLong(it.text)))
     || Object.values(payload.notes || {}).some(list => list.some(it => textTooLong(it.text)));
   if(longText){
@@ -1226,7 +1353,13 @@ function render(){
   DAYS.forEach((day, idx) => {
     const col = document.createElement('div');
     col.className = 'day-col' + (idx === todayIdx ? ' today' : '');
-    col.innerHTML = `<div class="day-head"><span>${day}</span><span class="datenum">${fmtDayNum(currentWeekStart, idx)}</span></div>`;
+    // "Dia a Dia" progress, only on today's column
+    let countBadge = '';
+    if(idx === todayIdx){
+      const c = routineCount(day);
+      if(c.total) countBadge = `<span class="routine-count${c.done === c.total ? ' complete' : ''}" title="Dia a Dia">${c.done}/${c.total}</span>`;
+    }
+    col.innerHTML = `<div class="day-head" data-routine-day="${day}" role="button" tabindex="0" title="Dia a Dia"><span>${day}</span><span class="head-right">${countBadge}<span class="datenum">${fmtDayNum(currentWeekStart, idx)}</span></span></div>`;
     const slotsWrap = document.createElement('div');
     slotsWrap.className = 'slots';
     data.days[day].forEach((slot, i) => {
@@ -1312,11 +1445,24 @@ function render(){
   attachHandlers();
   renderShit();
   applyMoveHighlight();
+  if(routineDay && !routineEditing) renderRoutine(); // e.g. week reloaded from another device
 }
 
 /* ===================== EVENT HANDLERS ===================== */
 
 function attachHandlers(){
+  // day header: open the "Dia a Dia" checklist for that day
+  daysGrid.querySelectorAll('[data-routine-day]').forEach(el => {
+    el.addEventListener('click', () => {
+      if(moveSource || isClickSuppressed()) return;
+      openRoutine(el.dataset.routineDay);
+    });
+    el.addEventListener('keydown', (e) => {
+      if(moveSource) return; // same guard as the click handler
+      if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); openRoutine(el.dataset.routineDay); }
+    });
+  });
+
   // day slot: click to open edit modal
   daysGrid.querySelectorAll('[data-open-day]').forEach(el => {
     el.addEventListener('click', () => {
@@ -1387,6 +1533,350 @@ function removeNoteItemById(section, id){
   const idx = arr.findIndex(i => i.id === id);
   if(idx > -1) arr.splice(idx, 1);
 }
+
+/* ===================== DIA A DIA (daily routine) ===================== */
+/* One global task list (routine_items, own revision) shared by every day.
+   Which tasks are ticked off is stored per day inside the week
+   (data.routine[day] = [ids]) and saved with the normal week save, so it
+   gets the week's auto-save, offline cache and conflict handling for free. */
+
+const routineOverlay = document.getElementById('routineOverlay');
+const routineList = document.getElementById('routineList');
+const routineTitle = document.getElementById('routineTitle');
+const routineSub = document.getElementById('routineSub');
+const routineEditBtn = document.getElementById('routineEditBtn');
+let routineSaveFailed = false;
+let routineMigrationAlerted = false; // one throttle for the missing-tables alert
+
+function normalizeRoutine(r){
+  const items = (r && Array.isArray(r.items) ? r.items : [])
+    .filter(i => i && typeof i.id === 'string' && ROUTINE_ID_RE.test(i.id))
+    .map(i => ({id: i.id, text: typeof i.text === 'string' ? i.text : ''}));
+  return {items, revision: (r && typeof r.revision === 'number') ? r.revision : 0};
+}
+
+function routineItemIds(){
+  return new Set(routine ? routine.items.map(i => i.id) : []);
+}
+
+// {done, total} for a day of the viewed week; ids of deleted tasks don't count
+function routineCount(day){
+  if(!routine || !data || !data.routine) return {done:0, total:0};
+  const ids = routineItemIds();
+  const done = (data.routine[day] || []).filter(id => ids.has(id)).length;
+  return {done, total: ids.size};
+}
+
+function cacheRoutine(){
+  if(!routine) return;
+  try{
+    localStorage.setItem(ROUTINE_CACHE_KEY, JSON.stringify({
+      items: routine.items, revision: routine.revision, dirty: routineDirty || routineSaveFailed
+    }));
+  }catch(_){}
+}
+function loadCachedRoutine(){
+  try{
+    const parsed = JSON.parse(localStorage.getItem(ROUTINE_CACHE_KEY) || 'null');
+    return parsed ? {...normalizeRoutine(parsed), dirty: !!parsed.dirty} : null;
+  }catch(_){ return null; }
+}
+
+async function loadRoutine(){
+  // never overwrite local edits that are still on their way to the server
+  if(routineDirty || routineSavePromise || routineEditing) return;
+  const cached = loadCachedRoutine();
+  try{
+    const res = await fetch(`${API_URL}?routine=1`);
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+    const server = normalizeRoutine(await res.json());
+    if(routineDirty || routineSavePromise || routineEditing) return; // edited meanwhile
+    if(cached && cached.dirty && cached.revision === server.revision){
+      // offline edits made on top of the current server version: push them
+      routine = {items: cached.items, revision: cached.revision};
+      routineDirty = true;
+      scheduleRoutineSave();
+    }else{
+      routine = server;
+      routineSaveFailed = false;
+    }
+  }catch(e){
+    console.error('Dia-a-Dia-Liste laden fehlgeschlagen', e);
+    if(!routine && cached){
+      routine = {items: cached.items, revision: cached.revision};
+      if(cached.dirty) routineSaveFailed = true; // retried by the poll
+    }
+  }
+  cacheRoutine();
+  if(data) render();
+  if(routineDay) renderRoutine();
+}
+
+function scheduleRoutineSave(){
+  routineDirty = true;
+  cacheRoutine();
+  if(routineSaveTimer) clearTimeout(routineSaveTimer);
+  routineSaveTimer = setTimeout(saveRoutine, SAVE_DEBOUNCE_MS);
+}
+// Sends pending list edits right away (before a week save that may
+// reference a brand-new task id).
+function flushRoutineSave(){
+  if(routineSaveTimer || (routineDirty && !routineSavePromise)) return saveRoutine();
+  return routineSavePromise || Promise.resolve();
+}
+
+function saveRoutine(){
+  if(routineSaveTimer){ clearTimeout(routineSaveTimer); routineSaveTimer = null; }
+  if(!routine || !routineDirty) return Promise.resolve();
+  if(routineSavePromise) return routineSavePromise; // finally{} re-queues leftover edits
+  routineDirty = false;
+  // blanks are sent as-is while they are being edited: dropping them here
+  // would make the server delete the task — and all its check-offs in every
+  // week; finishRoutineEditing turns blanks into an explicit, confirmed delete
+  const items = routine.items.map(i => ({id: i.id, text: i.text.trim()}));
+  const hadFailed = routineSaveFailed;
+  const baseRevision = routine.revision;
+  routineSavePromise = (async () => {
+    try{
+      const res = await postApiJson({type: 'routine', items, base_revision: baseRevision});
+      routine.revision = res.revision;
+      routineSaveFailed = false;
+      // week saves that ran while this save was failing may have had checks
+      // for not-yet-existing ids dropped: push the week again now that the
+      // ids exist server-side (the filtered hash makes that a real write)
+      if(hadFailed && data) scheduleSave();
+    }catch(e){
+      if(e.status === 409 && e.response && e.response.server){
+        routine = normalizeRoutine(e.response.server);
+        routineDirty = false;
+        routineSaveFailed = false;
+        alert('Die Dia-a-Dia-Liste wurde inzwischen auf einem anderen Gerät geändert. Die aktuelle Liste wurde geladen – bitte wiederhole deine letzte Änderung, falls sie fehlt.');
+      }else if(e.status === 400){
+        console.error('Dia-a-Dia-Liste abgelehnt', e);
+        alert('Die Dia-a-Dia-Liste konnte nicht gespeichert werden (ungültiger Eintrag).');
+        routineSaveFailed = false;
+        routineDirty = false;
+        setTimeout(loadRoutine, 0); // back to the server version
+      }else if(e.status === 503){
+        console.error('Dia-a-Dia-Liste speichern fehlgeschlagen (Tabellen fehlen)', e);
+        routineDirty = true;
+        routineSaveFailed = true; // retried by the poll / next edit
+        if(!routineMigrationAlerted){
+          routineMigrationAlerted = true;
+          alert('Die Dia-a-Dia-Tabellen fehlen in der Datenbank und konnten nicht angelegt werden (fehlende CREATE-Rechte?). Bitte importiere schema.sql erneut.');
+        }
+      }else{
+        console.error('Dia-a-Dia-Liste speichern fehlgeschlagen', e);
+        routineDirty = true;
+        routineSaveFailed = true; // retried by the poll / next edit
+      }
+    }finally{
+      routineSavePromise = null;
+      cacheRoutine();
+      if(routineDirty && !routineSaveFailed) scheduleRoutineSave();
+      if(data) render();
+      if(routineDay && !routineEditing) renderRoutine();
+    }
+  })();
+  return routineSavePromise;
+}
+
+async function pollRoutine(){
+  if(document.hidden) return;
+  if(routineSaveFailed && !routineSavePromise){ routineSaveFailed = false; saveRoutine(); return; }
+  if(!routine || routineDirty || routineSavePromise || routineEditing) return;
+  try{
+    const res = await fetch(`${API_URL}?routine=1&revision_only=1`);
+    if(!res.ok) return;
+    const info = await res.json();
+    if(typeof info.revision === 'number' && info.revision !== routine.revision) loadRoutine();
+  }catch(_){}
+}
+
+function openRoutine(day){
+  if(!DAYS.includes(day)) return;
+  cancelMove();
+  routineDay = day;
+  routineEditing = false;
+  if(!routine) loadRoutine();
+  renderRoutine();
+  routineOverlay.classList.remove('hidden');
+}
+
+function finishRoutineEditing(){
+  if(!routineEditing) return;
+  routineEditing = false;
+  if(routine){
+    const blanks = routine.items.filter(i => i.text.trim() === '');
+    const kept = routine.items.filter(i => i.text.trim() !== '');
+    if(blanks.length){
+      // emptying a row is equivalent to deleting it — and that also removes
+      // its check-offs from all weeks, so it gets the ✕ button's confirmation
+      const msg = blanks.length === 1
+        ? 'Eine leere Aufgabe entfernen? Sie verschwindet auch aus allen vergangenen Tagen.'
+        : `${blanks.length} leere Aufgaben entfernen? Sie verschwinden auch aus allen vergangenen Tagen.`;
+      if(confirm(msg)){
+        routine.items = kept;
+        routineDirty = true;
+      }
+    }
+    routine.items.forEach(i => { i.text = i.text.trim(); });
+  }
+  if(routineDirty) flushRoutineSave();
+}
+
+function closeRoutine(){
+  finishRoutineEditing();
+  routineOverlay.classList.add('hidden');
+  routineDay = null;
+  render();
+}
+
+function toggleRoutineCheck(id){
+  if(!routineDay || !data) return;
+  const list = data.routine[routineDay] || (data.routine[routineDay] = []);
+  const at = list.indexOf(id);
+  if(at > -1) list.splice(at, 1); else list.push(id);
+  flushRoutineSave(); // a brand-new task must reach the server before the week does
+  scheduleSave();
+  render();
+  renderRoutine();
+}
+
+function renderRoutine(){
+  if(!routineDay) return;
+  const idx = DAYS.indexOf(routineDay);
+  routineTitle.textContent = 'Dia a Dia';
+  routineSub.textContent = `${routineDay}, ${fmtDayNum(currentWeekStart, idx)}`;
+  routineEditBtn.textContent = routineEditing ? 'Fertig bearbeiten' : 'Bearbeiten';
+  routineEditBtn.disabled = !routine;
+  routineList.innerHTML = '';
+
+  if(!routine){
+    routineList.innerHTML = '<div class="routine-empty">Liste wird geladen…</div>';
+    return;
+  }
+
+  if(!routineEditing){
+    if(!routine.items.length){
+      routineList.innerHTML = '<div class="routine-empty">Noch keine Aufgaben. Tippe auf „Bearbeiten“, um deine tägliche Routine anzulegen.</div>';
+      return;
+    }
+    const checked = new Set((data && data.routine[routineDay]) || []);
+    routine.items.forEach(item => {
+      const row = document.createElement('div');
+      const done = checked.has(item.id);
+      row.className = 'routine-row' + (done ? ' done' : '');
+      row.setAttribute('role', 'checkbox');
+      row.setAttribute('aria-checked', done ? 'true' : 'false');
+      row.tabIndex = 0;
+      row.innerHTML = `<div class="dot ${done ? 'done' : ''}"></div><div class="routine-text">${escapeHtml(item.text)}</div>`;
+      row.addEventListener('click', () => toggleRoutineCheck(item.id));
+      row.addEventListener('keydown', (e) => {
+        if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggleRoutineCheck(item.id); }
+      });
+      routineList.appendChild(row);
+    });
+    return;
+  }
+
+  // edit mode: rename, reorder, delete, add
+  routine.items.forEach((item, i) => {
+    const row = document.createElement('div');
+    row.className = 'routine-row editing';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = item.text;
+    input.maxLength = 120; // 120 chars always fit the 500-byte server limit
+    input.addEventListener('input', () => {
+      item.text = input.value;
+      scheduleRoutineSave(); // also while blank: the save keeps the id, blanks are only dropped via the finish confirm
+    });
+    row.appendChild(input);
+    const mk = (label, title, cls, disabled, fn) => {
+      const b = document.createElement('button');
+      b.className = 'routine-icon-btn' + (cls ? ' ' + cls : '');
+      b.textContent = label;
+      b.title = title;
+      b.disabled = disabled;
+      b.addEventListener('click', fn);
+      row.appendChild(b);
+    };
+    mk('↑', 'Nach oben', '', i === 0, () => moveRoutineItem(i, -1));
+    mk('↓', 'Nach unten', '', i === routine.items.length - 1, () => moveRoutineItem(i, 1));
+    mk('✕', 'Löschen', 'del', false, () => deleteRoutineItem(item));
+    routineList.appendChild(row);
+  });
+
+  if(routine.items.length < ROUTINE_MAX_ITEMS){
+    const row = document.createElement('div');
+    row.className = 'routine-row editing';
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.placeholder = '+ Neue Aufgabe';
+    input.maxLength = 120;
+    const add = () => {
+      const text = input.value.trim();
+      if(!text) return;
+      input.value = ''; // re-rendering removes this input and fires blur again
+      routine.items.push({id: newRoutineId(), text});
+      scheduleRoutineSave();
+      renderRoutine();
+      const fresh = routineList.querySelector('input[placeholder]');
+      if(fresh) fresh.focus();
+    };
+    input.addEventListener('keydown', (e) => { if(e.key === 'Enter'){ e.preventDefault(); add(); } });
+    input.addEventListener('blur', add);
+    row.appendChild(input);
+    routineList.appendChild(row);
+  }
+}
+
+function newRoutineId(){
+  const used = routineItemIds();
+  let id;
+  do{ id = uid(); }while(!ROUTINE_ID_RE.test(id) || used.has(id));
+  return id;
+}
+
+function moveRoutineItem(i, dir){
+  const j = i + dir;
+  if(!routine || j < 0 || j >= routine.items.length) return;
+  [routine.items[i], routine.items[j]] = [routine.items[j], routine.items[i]];
+  scheduleRoutineSave();
+  renderRoutine();
+}
+
+function deleteRoutineItem(item){
+  if(!routine) return;
+  const label = item.text.trim() || 'diese Aufgabe';
+  if(item.text.trim() && !confirm(`„${label}“ löschen? Die Aufgabe verschwindet auch aus allen vergangenen Tagen.`)) return;
+  routine.items = routine.items.filter(i => i.id !== item.id);
+  scheduleRoutineSave();
+  renderRoutine();
+}
+
+routineEditBtn.addEventListener('click', () => {
+  if(!routine) return;
+  if(routineEditing){ finishRoutineEditing(); }
+  else{ routineEditing = true; }
+  renderRoutine();
+  if(routineEditing && !routine.items.length){
+    const fresh = routineList.querySelector('input[placeholder]');
+    if(fresh) fresh.focus();
+  }
+});
+document.getElementById('routineCloseBtn').addEventListener('click', closeRoutine);
+routineOverlay.addEventListener('click', (e) => { if(e.target === routineOverlay) closeRoutine(); });
+document.addEventListener('keydown', (e) => {
+  if(e.key === 'Escape' && routineDay) closeRoutine();
+});
+setInterval(pollRoutine, 20000);
+document.addEventListener('visibilitychange', () => {
+  if(document.visibilityState === 'hidden') flushRoutineSave();
+  else loadRoutine();
+});
+window.addEventListener('pagehide', () => { flushRoutineSave(); });
 
 /* ===================== SHIT-LISTE ===================== */
 /* Global backlog section at the bottom of the page. Index-addressable like
@@ -2602,6 +3092,7 @@ document.addEventListener('visibilitychange', () => {
 
 loadWeek();
 loadShit();
+loadRoutine();
 
 // Restore the open/closed state of the shit-list section
 try{

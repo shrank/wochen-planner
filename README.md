@@ -24,6 +24,7 @@ A lightweight, paper-like weekly planning web app. Track appointments, a shoppin
 - Auto-save with a status pill and a local backup of unsaved changes
 - The current week's data and the Shit-Liste are cached in localStorage so the planner stays usable without internet
 - 90° rotation mode for tablets
+- **Dia a Dia**: one list of daily routine tasks, the same for every day. Tap a day header to open that day's checklist; check-offs are stored separately per day. Today's header shows the progress (e.g. `3/5`, green when complete)
 
 ## Tech stack
 
@@ -41,7 +42,7 @@ A lightweight, paper-like weekly planning web app. Track appointments, a shoppin
    ```
 3. Open http://localhost:8080.
 
-The database schema is imported automatically on the first start.
+The database schema is imported automatically on the first start. Existing databases get the Dia-a-Dia tables (`routine_items`, `routine_meta`, `routine_checks`) created automatically by `api.php` on first use (the database user needs `CREATE` permission; otherwise re-import `schema.sql`, which is safe to run again).
 
 ## Manual installation
 
@@ -72,6 +73,7 @@ The database schema is imported automatically on the first start.
 - Tap **💩 Shit-Liste** at the bottom to open or close the backlog; tap any cell to edit it.
 - Long-press an entry for about 350 ms, then tap the target slot to move it — targets are day-grid slots, note sections and Shit-Liste cells.
 - Set a date on a **Diverses** or day-grid entry, or on a Shit-Liste entry, to have it jump to that day's column automatically. Moving an entry manually clears its date — reposition it and it keeps that spot.
+- Tap a day header (e.g. **Montag**) to open the **Dia a Dia** checklist for that day; tap a task to check it off. Use **Bearbeiten** in the checklist to add, rename, reorder or delete routine tasks. Deleting a task removes it from past days too.
 - Use **Woche abschließen** to mark the current week closed and carry open shopping/misc items into the next week.
 
 ## Security note
@@ -86,11 +88,14 @@ There is **no built-in authentication**. Anything that can reach `api.php` can r
 - `GET api.php?shitlist=1` — load the Shit-Liste (`{ items, revision }`).
 - `GET api.php?shitlist=1&revision_only=1` — lightweight Shit-Liste revision poll.
 - `POST api.php` with `{ type: "shitlist", items, base_revision }` — save the Shit-Liste (base_revision must be an integer; max 400 items; item text max 8000 bytes).
+- `GET api.php?routine=1` — load the Dia-a-Dia routine list (`{ items: [{id, text}], revision }`); add `&revision_only=1` for a revision poll.
+- `POST api.php` with `{ type: "routine", items: [{id, text}], base_revision }` — save the routine list (max 100 items, id `[a-z0-9]{1,16}`, text max 500 bytes). The save replaces the whole list: ids missing from the save are deleted, together with their check-off history in every week.
+- Week loads and saves also carry `routine: { <day>: [checked routine ids] }`; checks for ids not in the routine list are dropped.
 - Stale writes return HTTP 409 with the current server state so the client can show a conflict dialog.
 
 ### Known limitation
 
-The week plan and the Shit-Liste are saved as two independent requests (each with its own revision), so a cross-store move is not atomic. If the backlog hits a conflict during such a move the dialog offers safe choices: „zusammenführen“ keeps the server entries and appends the locally moved item; „Abbrechen“ loads the server version and discards entries that are locally new. While the dialog is resolving, backlog cells are briefly locked against edits, deletes and move targets. Because backlog entries have no stable IDs yet, a merge cannot detect deleted or edited-elsewhere entries: local deletions can reappear and entries that changed since the last sync (edits, done-toggles) can end up duplicated — follow-up: ID-based entries with a real three-way merge. A merge result is capped at 400 entries (server entries first); anything over the cap is dropped locally with a warning so the list stays savable. Resolving the week-side conflict with "Server-Version laden" re-inserts the most recent backlog→week move; an entry moved in an earlier, separate save can still be lost — real data loss until a single transactional endpoint exists. Unsaved edits normally survive closing the tab — the flush requests are sent with `keepalive`; only very large payloads (over ~64 KB, i.e. hundreds of backlog entries) can still be lost mid-save. A single transactional endpoint would remove the remaining edge cases entirely. Swaps that would push an entry into an occupied cell of the other store are blocked — free the target cell first. A backlog entry whose move into a different week succeeded can reappear in the backlog when the backlog save then hits a conflict and is resolved with „Abbrechen“ — dedupe by hand. The mirror case: if the backlog save succeeded and the week save then hits a conflict resolved with „Server-Version laden“, the entry exists in both stores — dedupe by hand as well.
+The week plan and the Shit-Liste are saved as two independent requests (each with its own revision), so a cross-store move is not atomic. If the backlog hits a conflict during such a move the dialog offers safe choices: „zusammenführen“ keeps the server entries and appends the locally moved item; „Abbrechen“ loads the server version and discards entries that are locally new. While the dialog is resolving, backlog cells are briefly locked against edits, deletes and move targets. Because backlog entries have no stable IDs yet, a merge cannot detect deleted or edited-elsewhere entries: local deletions can reappear and entries that changed since the last sync (edits, done-toggles) can end up duplicated — follow-up: ID-based entries with a real three-way merge. A merge result is capped at 400 entries (server entries first); anything over the cap is dropped locally with a warning so the list stays savable. Resolving the week-side conflict with "Server-Version laden" re-inserts the most recent backlog→week move; an entry moved in an earlier, separate save can still be lost — real data loss until a single transactional endpoint exists. Unsaved edits normally survive closing the tab — the flush requests are sent with `keepalive`; only very large payloads (over ~64 KB, i.e. hundreds of backlog entries) can still be lost mid-save. A single transactional endpoint would remove the remaining edge cases entirely. Swaps that would push an entry into an occupied cell of the other store are blocked — free the target cell first. A backlog entry whose move into a different week succeeded can reappear in the backlog when the backlog save then hits a conflict and is resolved with „Abbrechen“ — dedupe by hand. The mirror case: if the backlog save succeeded and the week save then hits a conflict resolved with „Server-Version laden“, the entry exists in both stores — dedupe by hand as well. Deleting a routine task removes its check-offs from all weeks immediately; other devices that still have a week open reconcile on their next save or reload.
 
 ## Credits
 
