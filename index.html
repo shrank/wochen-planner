@@ -1868,13 +1868,21 @@ function removeNoteLoc(loc){
   removeNoteItemById(loc.section, loc.id);
 }
 
+// A manual long-press move re-positions an entry: the old date anchor is
+// dropped so it stays where it was placed instead of jumping back into the
+// dated column on the next dialog save. Entries moved into the Shit-Liste
+// stay undated too (same convention as the 💩 button).
+function dropDate(val){
+  return {text: val.text || '', date: '', time: val.time || '', done: !!val.done};
+}
+
 function performMove(sourceLoc, targetLoc){
   const sourceVal = getValue(sourceLoc);
 
   if(sourceLoc.type === 'day' && targetLoc.type === 'day'){
     const targetVal = getValue(targetLoc);
-    setDaySlot(sourceLoc, targetVal);
-    setDaySlot(targetLoc, sourceVal);
+    setDaySlot(sourceLoc, dropDate(targetVal));
+    setDaySlot(targetLoc, dropDate(sourceVal));
     return;
   }
   if(sourceLoc.type === 'day' && (targetLoc.type === 'note' || targetLoc.type === 'notelist')){
@@ -1886,7 +1894,7 @@ function performMove(sourceLoc, targetLoc){
   if(sourceLoc.type === 'note' && targetLoc.type === 'day'){
     const targetVal = getValue(targetLoc);
     removeNoteLoc(sourceLoc);
-    setDaySlot(targetLoc, sourceVal);
+    setDaySlot(targetLoc, dropDate(sourceVal));
     if(targetVal.text){
       insertNoteItem({type:'notelist', section: sourceLoc.section}, targetVal, null);
     }
@@ -1906,21 +1914,21 @@ function performMove(sourceLoc, targetLoc){
   }
   if(sourceLoc.type === 'day' && targetLoc.type === 'shit'){
     const targetVal = getValue(targetLoc);
-    setDaySlot(sourceLoc, targetVal);
-    setShitItem(targetLoc.index, sourceVal);
+    setDaySlot(sourceLoc, dropDate(targetVal));
+    setShitItem(targetLoc.index, dropDate(sourceVal));
     return;
   }
   if(sourceLoc.type === 'shit' && targetLoc.type === 'day'){
     const targetVal = getValue(targetLoc);
-    setShitItem(sourceLoc.index, targetVal);
-    setDaySlot(targetLoc, sourceVal);
+    setShitItem(sourceLoc.index, dropDate(targetVal));
+    setDaySlot(targetLoc, dropDate(sourceVal));
     return;
   }
   if(sourceLoc.type === 'note' && targetLoc.type === 'shit'){
     // cross-store swaps into occupied cells are blocked in commitMove, so a
     // note→shit move never leaves a displaced value to preserve
     removeNoteLoc(sourceLoc);
-    setShitItem(targetLoc.index, sourceVal);
+    setShitItem(targetLoc.index, dropDate(sourceVal));
     return;
   }
   if(sourceLoc.type === 'shit' && (targetLoc.type === 'note' || targetLoc.type === 'notelist')){
@@ -2080,12 +2088,14 @@ let lastWeekMoveToShit = null;
 // after the corresponding save succeeded — unrelated moves never wipe them.
 function rememberShitMoveToWeek(movedFromShit, movedFromWeek, targetLoc){
   if(targetLoc.type === 'shit'){
-    if(movedFromWeek) lastWeekMoveToShit = { val: movedFromWeek, seq: ++shitMoveSeq };
+    if(movedFromWeek) lastWeekMoveToShit = { val: dropDate(movedFromWeek), seq: ++shitMoveSeq };
     return;
   }
   if(!movedFromShit){ return; }
+  // the record mirrors the moved state: dates dropped by the move are dropped
+  // here too, so conflict re-insertions and dedup keys match the live entry
   lastShitMoveToWeek = {
-    val: movedFromShit,
+    val: targetLoc.type === 'day' ? dropDate(movedFromShit) : movedFromShit,
     week: weekParam(currentWeekStart),
     day: targetLoc.type === 'day' ? targetLoc.day : null,
     index: targetLoc.type === 'day' ? targetLoc.index : null,

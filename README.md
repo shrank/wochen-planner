@@ -18,6 +18,7 @@ A lightweight, paper-like weekly planning web app. Track appointments, a shoppin
 - Long-press an entry, then tap a target slot to move it within the same week or into another week — this works between the day grid, the note sections and the Shit-Liste
 - The edit dialog has a 💩 button that moves any entry to the Shit-Liste
 - Add a date to a **Diverses** or day-grid entry or a Shit-Liste entry and it automatically moves to that day's column
+- Long-press moves drop the entry's date: once you place an entry manually it stays where you put it instead of jumping back to the dated column (and entries moved into the Shit-Liste stay undated, just like with the 💩 button)
 - Close a week: open **Kaufen** and **Diverses** items are carried over to the next week
 - Optimistic locking with a conflict-resolution dialog when multiple devices edit the same week (or the Shit-Liste)
 - Auto-save with a status pill and a local backup of unsaved changes
@@ -70,7 +71,7 @@ The database schema is imported automatically on the first start.
 - Tap the 💩 button in the dialog to move the entry to the Shit-Liste.
 - Tap **💩 Shit-Liste** at the bottom to open or close the backlog; tap any cell to edit it.
 - Long-press an entry for about 350 ms, then tap the target slot to move it — targets are day-grid slots, note sections and Shit-Liste cells.
-- Set a date on a **Diverses** or day-grid entry, or on a Shit-Liste entry, to have it jump to that day's column automatically.
+- Set a date on a **Diverses** or day-grid entry, or on a Shit-Liste entry, to have it jump to that day's column automatically. Moving an entry manually clears its date — reposition it and it keeps that spot.
 - Use **Woche abschließen** to mark the current week closed and carry open shopping/misc items into the next week.
 
 ## Security note
