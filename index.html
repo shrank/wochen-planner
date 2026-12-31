@@ -820,8 +820,12 @@ let shitTooLongAlerted = false;
 let shitConflictResolving = false; // conflict dialog running: backlog-cell dialogs/moves blocked
 let shitMoveSeq = 0;
 const SAVE_DEBOUNCE_MS = 400;
+const REQUEST_TIMEOUT_MS = 15000; // bounds save/load waits (e.g. during a week switch)
 const MAX_RETRIES = 2;
 const BACKUP_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+function requestTimeoutSignal(){ // graceful: no signal on very old browsers
+  return (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : null;
+}
 
 function getMonday(d){
   const date = new Date(d);
@@ -953,7 +957,7 @@ function normalize(d){
 async function fetchWeekData(weekStart, allowCached){
   const week = weekParam(weekStart);
   try{
-    const res = await fetch(`${API_URL}?week=${week}`);
+    const res = await fetch(`${API_URL}?week=${week}`, {signal: requestTimeoutSignal()});
     if(!res.ok) throw new Error('HTTP ' + res.status);
     return normalize(await res.json());
   }catch(e){
@@ -976,7 +980,8 @@ async function postApiJson(body){
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: text,
-    keepalive: text.length < 60000
+    keepalive: text.length < 60000,
+    signal: requestTimeoutSignal()
   });
   const respBody = await res.json().catch(() => ({}));
   if(!res.ok){
@@ -1005,16 +1010,19 @@ async function postWeekData(weekStart, weekData, baseRevision, force){
 async function loadWeek(){
   cancelMove();
   setSaveStatus('loading');
+  const week = new Date(currentWeekStart); // captured: stale responses must not clobber the view
   try{
-    const loaded = await fetchWeekData(currentWeekStart, true);
+    const loaded = await fetchWeekData(week, true);
+    if(week.getTime() !== currentWeekStart.getTime()) return; // switched mid-fetch
     data = loaded;
     currentRevision = loaded.revision || 0;
     saveBlocked = false;
     saveErrorAlerted = false;
     weekSaveFailed = false;
-    clearLocalBackup(currentWeekStart);
+    clearLocalBackup(week);
     setSaveStatus(shitSaveFailed ? 'error-save' : 'saved');
   }catch(e){
+    if(week.getTime() !== currentWeekStart.getTime()) return; // stale failure: don't block the new week
     console.error('Laden fehlgeschlagen', e);
     saveBlocked = true;
     setSaveStatus('error-load');
@@ -1068,11 +1076,10 @@ async function saveWeek(){
   dirty = false;
   saveInFlight = true;
   setSaveStatus('saving');
-  // snapshot FIRST, before any await: the week can be switched (Nächste/
-  // Vorherige) while a pending routine save is finishing — flushSave() would
-  // return immediately (dirty is already false) and the resumed save would
-  // otherwise post this week's data under the other week's date
-  const weekSnapshot = currentWeekStart;
+  // snapshot FIRST, before any await — and COPY the date (not a reference): a
+  // running save must not follow navigation (Nächste/Vorherige) to the other
+  // week, or this week's data is posted under the other week's date
+  const weekSnapshot = new Date(currentWeekStart);
   const payload = JSON.parse(JSON.stringify(data)); // snapshot: retries must not pick up later edits
   const seqAtCopy = shitMoveSeq;
   const baseRevision = currentRevision;
@@ -1128,7 +1135,7 @@ async function saveWeek(){
       attempt++;
       if(e.status === 409){
         saveInFlight = false;
-        handleConflict(e.response, payload, weekSnapshot);
+        await handleConflict(e.response, payload, weekSnapshot);
         return;
       }
       if(e.status === 400){
@@ -1164,8 +1171,20 @@ async function saveWeek(){
 }
 
 async function flushSave(){
-  if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
-  if(dirty || reDirty) await saveWeek();
+  // drain: wait for a running save, then flush follow-up edits until nothing
+  // is left — a week switch must never leave a save targeting the old week
+  while(true){
+    if(saveTimer){ clearTimeout(saveTimer); saveTimer = null; }
+    if(saveInFlight){
+      await new Promise(r => setTimeout(r, 50));
+      continue;
+    }
+    if(saveBlocked || !(dirty || reDirty)) return;
+    reDirty = false;
+    dirty = true;
+    await saveWeek();
+    if(dirty && !saveTimer && !saveInFlight) return; // the save failed
+  }
 }
 
 function setSaveStatus(state, message){
@@ -1523,7 +1542,7 @@ function attachHandlers(){
   notesRow.querySelectorAll('.preview-line').forEach(el => {
     el.addEventListener('click', (e) => {
       if(isClickSuppressed()) return;
-      goToNextWeek(e);
+      goToNextWeek();
     });
   });
 }
@@ -2994,18 +3013,28 @@ document.getElementById('rotateBtn').addEventListener('click', () => {
 
 /* ===================== NAV ===================== */
 
-async function goToPrevWeek(){
-  await flushSave();
-  currentWeekStart.setDate(currentWeekStart.getDate()-7);
-  currentWeekStart = getMonday(currentWeekStart);
-  loadWeek();
+let changingWeek = false;
+async function changeWeek(delta){
+  if(changingWeek) return; // rapid navigation clicks: ignore while a switch runs
+  changingWeek = true;
+  document.body.inert = true; // block input while a switch runs
+  try{
+    await flushSave();
+    if(dirty || reDirty){ // last save failed: ask instead of dropping edits silently
+      if(!confirm('Änderungen konnten nicht gespeichert werden. Trotzdem wechseln?')) return;
+      dirty = reDirty = false;
+    }
+    const next = new Date(currentWeekStart);
+    next.setDate(next.getDate() + delta * 7);
+    currentWeekStart = getMonday(next);
+    await loadWeek();
+  }finally{
+    document.body.inert = false;
+    changingWeek = false;
+  }
 }
-async function goToNextWeek(e){
-  await flushSave();
-  currentWeekStart.setDate(currentWeekStart.getDate()+7);
-  currentWeekStart = getMonday(currentWeekStart);
-  loadWeek();
-}
+async function goToPrevWeek(){ await changeWeek(-1); }
+async function goToNextWeek(){ await changeWeek(1); }
 
 document.getElementById('prevWeek').addEventListener('click', goToPrevWeek);
 document.getElementById('nextWeek').addEventListener('click', goToNextWeek);
